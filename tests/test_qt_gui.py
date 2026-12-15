@@ -76,6 +76,12 @@ class TerminalWidgetTests(unittest.TestCase):
         self.app.clipboard().setText("ls\nexit\n")
         term.paste()
         self.assertEqual(sent, ["ls\rexit\r"])
+    def test_zoom_changes_font_and_clamps(self):
+        term, _ = self.make()
+        self.assertEqual(term.zoom(2), 12)
+        self.assertEqual(term.font().pointSize(), 12)
+        self.assertEqual(term.set_font_size(500), 40)
+        self.assertEqual(term.set_font_size(1), 6)
 
 
 @unittest.skipIf(qt_gui is None, "PySide6 not installed")
@@ -83,6 +89,23 @@ class NewWindowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_menu_bar_and_connect_bar_toggle(self):
+        from MobaXSuite.ssh import SSHConfig
+
+        window = qt_gui.MainWindow(SSHConfig())
+        try:
+            titles = [a.text() for a in window.menuBar().actions()]
+            self.assertEqual(titles, ["&Session", "&View", "&Help"])
+            window.show()
+            window.toggle_connect_bar()
+            self.assertFalse(window.connect_card.isVisible())
+            window.toggle_connect_bar()
+            self.assertTrue(window.connect_card.isVisible())
+            window.zoom_terminal(1)             # no tab open: must not raise
+        finally:
+            window.close()
+            self.app.processEvents()
 
     def test_new_window_is_prefilled_and_tracked(self):
         from MobaXSuite.ssh import SSHConfig

@@ -166,6 +166,9 @@ QMenu::item:selected {{ background: {LIST_ACTIVE}; color: white; }}
 QMenu::separator {{ height: 1px; background: #454545; margin: 4px 0; }}
 
 QStatusBar {{ background: {STATUS_BG}; color: {STATUS_FG}; border: none; }}
+QMenuBar {{ background: #3c3c3c; color: {TEXT}; border: none; }}
+QMenuBar::item {{ padding: 4px 9px; background: transparent; }}
+QMenuBar::item:selected {{ background: #505050; }}
 QStatusBar::item {{ border: none; }}
 QStatusBar QLabel {{ color: {STATUS_FG}; padding: 0 8px; }}
 QToolBar {{ background: {SURFACE}; border: none; border-bottom: 1px solid #2b2b2b;
@@ -304,6 +307,7 @@ class TerminalWidget(QPlainTextEdit):
         self._formats = {}
         self._pending_cr = False
         self._size = (80, 24)
+        self._font_size = 10
 
         self.setReadOnly(True)
         self.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -495,8 +499,28 @@ class TerminalWidget(QPlainTextEdit):
 
     # -- geometry ------------------------------------------------------------
 
+    def set_font_size(self, points):
+        """Zoom: clamp to 6..40 pt and re-fit the PTY to the new cell size."""
+        self._font_size = max(6, min(40, int(points)))
+        self.setFont(mono_font(self._font_size))
+        self._recalc()
+        return self._font_size
+
+    def zoom(self, delta):
+        return self.set_font_size(self._font_size + delta)
+
+    def wheelEvent(self, event):                # Ctrl+wheel zooms like VS Code
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            self.zoom(1 if event.angleDelta().y() > 0 else -1)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self._recalc()
+
+    def _recalc(self):
         metrics = self.fontMetrics()
         char_w = max(1, metrics.horizontalAdvance("M"))
         line_h = max(1, metrics.lineSpacing())
@@ -920,6 +944,7 @@ class SessionTab(QWidget):
 
         self.term = TerminalWidget(self._send_keys, self._resize_pty,
                                    self._on_remote_cwd, self)
+        self.side = side
         splitter.addWidget(side)
         splitter.addWidget(self.term)
         splitter.setStretchFactor(0, 0)
@@ -1212,27 +1237,80 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(root)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        layout.addWidget(self._build_connect_card(ssh_settings, initial or {}))
+        self.connect_card = self._build_connect_card(ssh_settings, initial or {})
+        layout.addWidget(self.connect_card)
         layout.addWidget(self._build_tabs(), 1)
         self.setCentralWidget(root)
 
         status = QStatusBar(self)
         self.status_label = QLabel("Ready")
         self.sessions_label = QLabel("0 sessions")
+        self.active_label = QLabel("")
         status.addWidget(self.status_label, 1)
+        status.addPermanentWidget(self.active_label)
         status.addPermanentWidget(self.sessions_label)
         self.setStatusBar(status)
         self.host_edit.setFocus()
 
-        # All Ctrl+Shift: plain Ctrl+<letter> belongs to the remote shell.
-        for keys, slot in (("Ctrl+Shift+N", self.new_window),
-                           ("Ctrl+Shift+T", self._connect_clicked),
-                           ("Ctrl+Shift+W", self.close_current_tab)):
-            action = QAction(self)
-            action.setShortcut(QKeySequence(keys))
-            action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
-            action.triggered.connect(slot)
-            self.addAction(action)
+        self._build_menus()
+        self.tabs.currentChanged.connect(lambda _i: self._update_active())
+
+    def _build_menus(self):
+        """VS Code-style menu bar.  All shortcuts are Ctrl+Shift: plain
+        Ctrl+<letter> belongs to the remote shell."""
+        def add(menu, text, keys, slot):
+            action = QAction(text, self)
+            if keys:
+                action.setShortcut(QKeySequence(keys))
+                action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+            action.triggered.connect(lambda _checked=False: slot())
+            menu.addAction(action)
+            return action
+
+        session = self.menuBar().addMenu("&Session")
+        add(session, "New session tab", "Ctrl+Shift+T", self._connect_clicked)
+        add(session, "New window", "Ctrl+Shift+N", self.new_window)
+        session.addSeparator()
+        add(session, "Close tab", "Ctrl+Shift+W", self.close_current_tab)
+        add(session, "Close all tabs", None, self.close_all_tabs)
+        session.addSeparator()
+        add(session, "Exit", "Alt+F4", self.close)
+
+        view = self.menuBar().addMenu("&View")
+        add(view, "Toggle sidebar", "Ctrl+Shift+B", self.toggle_sidebar)
+        add(view, "Toggle connection bar", "Ctrl+Shift+K", self.toggle_connect_bar)
+        view.addSeparator()
+        add(view, "Zoom in", "Ctrl+Shift+=", lambda: self.zoom_terminal(1))
+        add(view, "Zoom out", "Ctrl+Shift+-", lambda: self.zoom_terminal(-1))
+        add(view, "Reset zoom", "Ctrl+Shift+0", lambda: self.zoom_terminal(0))
+
+        help_menu = self.menuBar().addMenu("&Help")
+        add(help_menu, "About", None, lambda: QMessageBox.about(
+            self, APP_NAME,
+            "{}\nKey-based SSH terminal with SFTP browser.\n\n"
+            "Ctrl+Shift+T new tab\nCtrl+Shift+B sidebar\n"
+            "Ctrl+wheel in the terminal zooms.".format(APP_NAME)))
+
+    def toggle_sidebar(self):
+        tab = self.tabs.currentWidget()
+        if tab is not None:
+            tab.side.setVisible(not tab.side.isVisible())
+
+    def toggle_connect_bar(self):
+        self.connect_card.setVisible(not self.connect_card.isVisible())
+
+    def zoom_terminal(self, delta):
+        tab = self.tabs.currentWidget()
+        if tab is None:
+            return
+        size = tab.term.set_font_size(10) if delta == 0 else tab.term.zoom(delta)
+        self.set_status("terminal font size {} pt".format(size))
+
+    def _update_active(self):
+        tab = self.tabs.currentWidget()
+        self.active_label.setText(
+            "{}  \u00b7  {}".format(tab.credentials.label, tab.state)
+            if tab is not None else "")
 
     @staticmethod
     def _forget(window):
@@ -1521,6 +1599,7 @@ class MainWindow(QMainWindow):
         index = self.tabs.indexOf(tab)
         if index >= 0:
             self.tabs.setTabIcon(index, dot_icon(STATE_COLORS.get(state, MUTED)))
+        self._update_active()
 
     def close_tab(self, tab):
         if tab is None or tab not in self._tabs:
