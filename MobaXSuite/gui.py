@@ -26,6 +26,7 @@ import os
 import queue
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, ttk
 
@@ -413,6 +414,7 @@ class SessionFrame(ttk.Frame):
         self._entries = {}
         self._pump_id = None
         self._history = []
+        self._editors = {}
         self._build()
 
     # -- construction ------------------------------------------------------
@@ -666,7 +668,7 @@ class SessionFrame(ttk.Frame):
         elif kind == "dir":
             self.navigate(browser.join(self.path, name))
         else:
-            self.app.set_status("file: {}".format(browser.join(self.path, name)))
+            self.open_editor(browser.join(self.path, name))
         return "break"
 
     def _on_select(self, _event=None):
@@ -685,6 +687,8 @@ class SessionFrame(ttk.Frame):
             pass
 
     def shutdown(self):
+        for editor in list(self._editors.values()):
+            editor.close(force=True)
         if self._pump_id is not None:
             try:
                 self.after_cancel(self._pump_id)
@@ -700,6 +704,277 @@ class SessionFrame(ttk.Frame):
                 session.close()
             except Exception as exc:            # noqa: BLE001
                 log.debug("session close failed: %s", exc)
+
+    # -- editors -----------------------------------------------------------
+
+    def open_editor(self, path):
+        """Open ``path`` in its own editor window (or raise the existing one)."""
+        if self.session is None:
+            self.app.set_status("not connected", error=True)
+            return
+        editor = self._editors.get(path)
+        if editor is not None and editor.winfo_exists():
+            editor.deiconify()
+            editor.lift()
+            editor.text.focus_set()
+            return
+        self._editors[path] = EditorWindow(self, path)
+
+    def editor_closed(self, path):
+        self._editors.pop(path, None)
+
+    def close_editors(self):
+        """Close every editor of this session. False if the user cancelled."""
+        for editor in list(self._editors.values()):
+            if not editor.close():
+                return False
+        return True
+
+
+def decode_for_edit(data):
+    """Bytes from the server -> (text, encoding, newline) for the Text widget.
+
+    Raises ValueError for binary data.  latin-1 is the fallback because it
+    maps every byte 1:1, so a non-UTF-8 file is saved back byte-identical.
+    """
+    if b"\x00" in data[:8192]:
+        raise ValueError("binary file (contains NUL bytes)")
+    encoding = "utf-8"
+    if data.startswith(b"\xef\xbb\xbf"):
+        encoding = "utf-8-sig"
+    try:
+        text = data.decode(encoding)
+    except UnicodeDecodeError:
+        encoding = "latin-1"
+        text = data.decode(encoding)
+    newline = "\r\n" if "\r\n" in text else "\n"
+    if newline != "\n":
+        text = text.replace("\r\n", "\n")
+    return text, encoding, newline
+
+
+def encode_from_edit(text, encoding, newline):
+    if newline != "\n":
+        text = text.replace("\n", newline)
+    return text.encode(encoding)
+
+
+class EditorWindow(tk.Toplevel):
+    """A separate window editing one remote file over SFTP.
+
+    Load and save run on worker threads; results come back through
+    ``App.post`` so Tk is only touched on the main thread.
+    """
+
+    def __init__(self, owner, path):
+        super().__init__(owner.app)
+        self.owner = owner
+        self.app = owner.app
+        self.path = path
+        self._encoding = "utf-8"
+        self._newline = "\n"
+        self._busy = False
+        self._loaded = False
+
+        self.title(self._title(False))
+        self.geometry("900x620")
+        self.configure(bg=BG)
+        self.protocol("WM_DELETE_WINDOW", self.close)
+
+        bar = ttk.Frame(self, style="Panel.TFrame")
+        bar.pack(fill="x")
+        ttk.Button(bar, text="Save", style="Accent.TButton",
+                   command=self.save).pack(side="left", padx=(8, 4), pady=6)
+        ttk.Button(bar, text="Reload", command=self.reload).pack(
+            side="left", padx=4, pady=6)
+        ttk.Button(bar, text="Close", command=self.close).pack(
+            side="right", padx=8, pady=6)
+        self.info_var = tk.StringVar(value="loading...")
+        ttk.Label(bar, textvariable=self.info_var, style="Panel.TLabel").pack(
+            side="left", padx=12)
+
+        body = ttk.Frame(self, style="Panel.TFrame")
+        body.pack(fill="both", expand=True)
+        self._font = _mono_font(self, 10)
+        self.text = tk.Text(
+            body, bg=TERM_BG, fg=TERM_FG, insertbackground=TERM_FG,
+            selectbackground="#264f78", selectforeground="#ffffff",
+            font=self._font, relief="flat", borderwidth=0, highlightthickness=0,
+            wrap="none", undo=True, maxundo=-1, autoseparators=True,
+            padx=8, pady=6, tabs=(self._font.measure(" " * 4),),
+        )
+        yscroll = ttk.Scrollbar(body, orient="vertical", command=self.text.yview)
+        xscroll = ttk.Scrollbar(body, orient="horizontal", command=self.text.xview)
+        self.text.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
+        yscroll.pack(side="right", fill="y")
+        xscroll.pack(side="bottom", fill="x")
+        self.text.pack(side="left", fill="both", expand=True)
+
+        self.text.bind("<<Modified>>", self._on_modified)
+        for sequence in ("<Control-s>", "<Control-S>"):
+            self.bind(sequence, lambda event: self.save() or "break")
+        for sequence in ("<Control-w>", "<Control-W>"):
+            self.bind(sequence, lambda event: self.close() and "break")
+        self.text.configure(state="disabled")
+        self.reload()
+
+    # -- helpers -----------------------------------------------------------
+
+    def _title(self, modified):
+        return "{}{} - {} - MobaXstream editor".format(
+            "*" if modified else "", self.path, self.owner.credentials.label)
+
+    @property
+    def modified(self):
+        try:
+            return bool(self.text.edit_modified())
+        except tk.TclError:
+            return False
+
+    def _on_modified(self, _event=None):
+        try:
+            self.title(self._title(self.modified))
+        except tk.TclError:
+            pass
+
+    def _set_info(self, text, error=False):
+        try:
+            self.info_var.set(text)
+        except tk.TclError:
+            return
+        if error:
+            self.app.set_status("{}: {}".format(self.path, text), error=True)
+
+    # -- load --------------------------------------------------------------
+
+    def reload(self):
+        if self._busy:
+            return
+        if self._loaded and self.modified and not messagebox.askyesno(
+                "Reload", "Discard your changes to {}?".format(self.path),
+                parent=self):
+            return
+        session = self.owner.session
+        if session is None:
+            self._set_info("not connected", error=True)
+            return
+        self._busy = True
+        self._set_info("loading...")
+        threading.Thread(target=self._load_worker, args=(session,),
+                         name="edit-load", daemon=True).start()
+
+    def _load_worker(self, session):
+        try:
+            data = session.read_file(self.path)
+            text, encoding, newline = decode_for_edit(data)
+        except Exception as exc:                # noqa: BLE001
+            message = "{}: {}".format(type(exc).__name__, exc)
+            self.app.post(lambda: self._load_failed(message))
+            return
+        self.app.post(lambda: self._loaded_ok(text, encoding, newline, len(data)))
+
+    def _loaded_ok(self, text, encoding, newline, size):
+        self._busy = False
+        if not self.winfo_exists():
+            return
+        self._encoding, self._newline = encoding, newline
+        self.text.configure(state="normal")
+        self.text.delete("1.0", "end")
+        self.text.insert("1.0", text)
+        self.text.edit_reset()
+        self.text.edit_modified(False)
+        self.text.mark_set("insert", "1.0")
+        self.text.see("1.0")
+        self.text.focus_set()
+        self._loaded = True
+        self._on_modified()
+        self._set_info("{:,} bytes  |  {}  |  {}".format(
+            size, encoding, "CRLF" if newline == "\r\n" else "LF"))
+
+    def _load_failed(self, message):
+        self._busy = False
+        if not self.winfo_exists():
+            return
+        self._set_info("cannot open: " + message, error=True)
+        if not self._loaded:
+            messagebox.showerror("Open file",
+                                 "Cannot open {}\n\n{}".format(self.path, message),
+                                 parent=self)
+            self.close(force=True)
+
+    # -- save --------------------------------------------------------------
+
+    def save(self):
+        if self._busy or not self._loaded:
+            return
+        session = self.owner.session
+        if session is None:
+            self._set_info("not connected - cannot save", error=True)
+            return
+        content = self.text.get("1.0", "end-1c")
+        try:
+            data = encode_from_edit(content, self._encoding, self._newline)
+        except UnicodeEncodeError as exc:
+            self._set_info("cannot encode as {}: {}".format(self._encoding, exc),
+                           error=True)
+            return
+        self._busy = True
+        self._set_info("saving...")
+        threading.Thread(target=self._save_worker, args=(session, data),
+                         name="edit-save", daemon=True).start()
+
+    def _save_worker(self, session, data):
+        try:
+            written = session.write_file(self.path, data)
+        except Exception as exc:                # noqa: BLE001
+            message = "{}: {}".format(type(exc).__name__, exc)
+            self.app.post(lambda: self._save_done(None, message))
+            return
+        self.app.post(lambda: self._save_done(written, None))
+
+    def _save_done(self, written, error):
+        self._busy = False
+        if not self.winfo_exists():
+            return
+        if error:
+            self._set_info("save failed: " + error, error=True)
+            messagebox.showerror("Save", "Could not save {}\n\n{}".format(
+                self.path, error), parent=self)
+            return
+        self.text.edit_modified(False)
+        self._on_modified()
+        self._set_info("saved {:,} bytes at {}".format(
+            written, time.strftime("%H:%M:%S")))
+        self.app.set_status("saved " + self.path)
+        self.owner.refresh()
+
+    # -- close -------------------------------------------------------------
+
+    def close(self, force=False):
+        """Close the window. Returns False if the user chose to keep it."""
+        if not force and self._loaded and self.modified:
+            answer = messagebox.askyesnocancel(
+                "Unsaved changes",
+                "Save changes to {} before closing?".format(self.path),
+                parent=self)
+            if answer is None:
+                return False
+            if answer:
+                # Save synchronously so closing cannot lose the edit.
+                try:
+                    data = encode_from_edit(self.text.get("1.0", "end-1c"),
+                                            self._encoding, self._newline)
+                    self.owner.session.write_file(self.path, data)
+                except Exception as exc:        # noqa: BLE001
+                    messagebox.showerror("Save", "Could not save {}\n\n{}".format(
+                        self.path, exc), parent=self)
+                    return False
+        self.owner.editor_closed(self.path)
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
+        return True
 
 
 class MobaxstreamApp(tk.Tk):
@@ -816,8 +1091,44 @@ class MobaxstreamApp(tk.Tk):
                   foreground=DIM).pack(side="left")
 
     def _build_tabs(self):
+        strip = ttk.Frame(self, style="TFrame")
+        strip.pack(fill="x", padx=8, pady=(6, 0))
+        ttk.Button(strip, text="Close all tabs",
+                   command=self.close_all_tabs).pack(side="right")
+        ttk.Button(strip, text="\u2715 Close tab",
+                   command=self.close_current_tab).pack(side="right", padx=(0, 6))
         self.notebook = ttk.Notebook(self)
         self.notebook.pack(fill="both", expand=True, padx=8, pady=6)
+        # Middle-click a tab header to close that tab.
+        self.notebook.bind("<Button-2>", self._on_tab_middle_click)
+
+    def close_current_tab(self):
+        try:
+            current = self.notebook.select()
+        except tk.TclError:
+            return
+        for frame in self._tabs:
+            if str(frame) == current:
+                self.close_tab(frame)
+                return
+
+    def close_all_tabs(self):
+        for frame in list(self._tabs):
+            self.close_tab(frame)
+            if frame in self._tabs:             # cancelled on unsaved edits
+                return
+
+    def _on_tab_middle_click(self, event):
+        try:
+            index = self.notebook.index("@{},{}".format(event.x, event.y))
+        except tk.TclError:
+            return
+        tabs = self.notebook.tabs()
+        if 0 <= index < len(tabs):
+            for frame in self._tabs:
+                if str(frame) == tabs[index]:
+                    self.close_tab(frame)
+                    return
 
     def _build_status(self):
         self.status_var = tk.StringVar(value="ready")
@@ -897,6 +1208,8 @@ class MobaxstreamApp(tk.Tk):
         return frame
 
     def close_tab(self, frame):
+        if not frame.close_editors():           # user cancelled a save prompt
+            return
         frame.shutdown()
         try:
             self.notebook.forget(frame)
@@ -954,6 +1267,9 @@ class MobaxstreamApp(tk.Tk):
     def on_close(self):
         if self._closing:
             return
+        for frame in list(self._tabs):          # ask about unsaved edits first
+            if not frame.close_editors():
+                return
         self._closing = True
         for frame in list(self._tabs):
             try:

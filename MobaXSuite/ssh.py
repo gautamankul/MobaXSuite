@@ -889,6 +889,49 @@ class SSHSession:
         entries.sort(key=lambda entry: (not entry.is_dir, entry.name.lower()))
         return DirectoryListing(path=target, entries=entries, source="sftp")
 
+    # -- remote file editing -------------------------------------------------
+
+    MAX_EDIT_BYTES = 5 * 1024 * 1024
+
+    def read_file(self, path, max_bytes=None):
+        """Return the raw bytes of a remote file over SFTP.
+
+        Refuses directories and anything larger than ``max_bytes`` (default
+        5 MiB) so a stray double-click cannot pull a huge log into Tk.
+        """
+        limit = self.MAX_EDIT_BYTES if max_bytes is None else max_bytes
+        target = _remote_normalize(path)
+        sftp = self._sftp
+        if sftp is None:
+            raise SSHError("no SFTP session")
+        attr = sftp.stat(target)
+        if stat.S_ISDIR(attr.st_mode or 0):
+            raise SSHError("{} is a directory".format(target))
+        size = int(attr.st_size or 0)
+        if size > limit:
+            raise SSHError("{} is {:,} bytes; the editor limit is {:,}".format(
+                target, size, limit))
+        with sftp.open(target, "rb") as handle:
+            return handle.read()
+
+    def write_file(self, path, data):
+        """Overwrite a remote file in place over SFTP.
+
+        Writing in place (rather than temp file + rename) keeps the file's
+        owner, permissions and hard links exactly as they were.
+        """
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        target = _remote_normalize(path)
+        sftp = self._sftp
+        if sftp is None:
+            raise SSHError("no SFTP session")
+        with sftp.open(target, "wb") as handle:
+            handle.set_pipelined(True)
+            handle.write(data)
+        self._log.info("saved %s (%d bytes)", target, len(data))
+        return len(data)
+
 
 def _remote_normalize(path):
     """Minimal POSIX normalisation, kept local so ssh.py stays stdlib-only."""
