@@ -1,0 +1,17 @@
+# no arguments: 127.0.0.1:2222 -> 127.0.0.1:22
+python -m mobaxstream
+
+# explicit target and listen port
+python -m mobaxstream --host server.example.com --port 22 --listen-port 2222
+
+# from an INI file (or set MOBAXSTREAM_CONFIG=/path/to/file.ini)
+python -m mobaxstream --config mobaxstream.ini
+
+# verbose
+python -m mobaxstream --host server.example.com --log-level DEBUG
+
+# if installed with `pip install -e .`
+mobaxstream --host server.example.com --port 22
+
+
+python -m unittest discover -s tests -v

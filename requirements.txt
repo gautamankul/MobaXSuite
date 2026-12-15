@@ -1,0 +1,2 @@
+# SSH sessions (the relay itself needs nothing beyond the standard library)
+paramiko>=3.4

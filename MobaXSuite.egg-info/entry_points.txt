@@ -1,0 +1,3 @@
+[console_scripts]
+MobaXSuite = MobaXSuite.cli:main
+MobaXSuite-gui = MobaXSuite.gui:main
