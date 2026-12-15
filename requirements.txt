@@ -1,2 +1,4 @@
 # SSH sessions (the relay itself needs nothing beyond the standard library)
 paramiko>=3.4
+# Modern desktop window (python -m MobaXSuite --gui); without it --gui falls back to Tk
+PySide6==6.12.1

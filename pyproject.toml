@@ -12,10 +12,12 @@ dependencies = ["paramiko>=3.4"]
 
 [project.optional-dependencies]
 relay-only = []
+gui = ["PySide6==6.12.1"]
 
 [project.scripts]
 MobaXSuite = "MobaXSuite.cli:main"
-MobaXSuite-gui = "MobaXSuite.gui:main"
+MobaXSuite-gui = "MobaXSuite.qt_gui:main"
+MobaXSuite-tk = "MobaXSuite.gui:main"
 
 [tool.setuptools]
 packages = ["MobaXSuite"]

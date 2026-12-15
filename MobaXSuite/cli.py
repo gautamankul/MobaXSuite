@@ -88,7 +88,9 @@ def build_parser() -> argparse.ArgumentParser:
     general.add_argument("--log-file", dest="log_file", default=None,
                          help="also append log lines to this file")
     general.add_argument("--gui", action="store_true",
-                         help="open the Tkinter window")
+                         help="open the window (Qt/PySide6; falls back to Tk)")
+    general.add_argument("--tk", action="store_true",
+                         help="with --gui: use the legacy Tkinter window")
     general.add_argument("--version", action="version",
                          version="mobaxstream {}".format(__version__))
     return parser
@@ -214,7 +216,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
 
     if args.gui:
-        from .gui import run as run_gui
+        run_gui = None
+        if not args.tk:
+            try:
+                from .qt_gui import run as run_gui
+            except ImportError as exc:
+                print("mobaxstream: PySide6 not available ({}); using the Tk "
+                      "window. Install it with: pip install PySide6==6.12.1"
+                      .format(exc), file=sys.stderr)
+        if run_gui is None:
+            from .gui import run as run_gui
 
         try:
             ssh_config = build_ssh_config(args)
