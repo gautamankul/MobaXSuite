@@ -6,6 +6,8 @@ Requires-Python: >=3.8
 Description-Content-Type: text/markdown
 Requires-Dist: paramiko>=3.4
 Provides-Extra: relay-only
+Provides-Extra: gui
+Requires-Dist: PySide6==6.12.1; extra == "gui"
 
 # MobaXstream
 
